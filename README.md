@@ -1,6 +1,6 @@
 # Experimental Synth — Sintetizador de Madera
 
-Sintetizador experimental de **GC Lab Chile**: una caja de madera con un teclado de 49 teclas reciclado de un Casio,
+Sintetizador experimental de **GC Lab Chile**: una caja de madera con un teclado de 49 teclas reciclado de un Casio MA-150,
 perillas, teclas mecánicas y LEDs RGB. Funciona con dos ESP32-S3 y tres placas de 180 × 75 mm diseñadas en KiCad 9.
 
 | Placa | Qué hace |
