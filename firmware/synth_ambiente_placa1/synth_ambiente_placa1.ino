@@ -20,9 +20,8 @@
 //    HUMEDAD (AHT21)    nota de piano eléctrico.                            CELESTE
 //
 //  Anillo 1: cada nota se enciende con el color de su fuente, donde cae en la escala.
-//  Anillo 2: color de ambiente (azul de noche, celeste de día) que se tiñe suave con el
-//  color del último estímulo; cada nota lanza una onda, y si hay alguien aparece un
-//  arco naranjo que crece al acercarse.
+//  Anillo 2: igual que el anillo 1 (las mismas notas, en el mismo lugar y color), pero sobre
+//  el azul del cielo (profundo de noche, celeste de día) en vez del verde de la planta.
 //  Compilar con «USB CDC On Boot: Enabled».
 // ============================================================
 #pragma GCC optimize("O2")
@@ -33,6 +32,15 @@
 #include <ESP_I2S.h>
 #include "driver/rmt_tx.h"
 #include <math.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include "esp_netif.h"
+#include "pagina.h"               // la app del teléfono (monitor_web/index.html, generada con empaquetar.py)
+
+// ---- Red WiFi propia: el teléfono se conecta y la app se abre sola en 192.168.4.1 ----
+#define WIFI_NOMBRE "Experimental Synth"
+#define WIFI_CLAVE  ""            // red abierta: cualquiera puede mirar (la app solo lee). Para cerrarla: 8+ caracteres
 
 // ---- Pines (Placa 1 en KiCad) ----
 #define PIN_SDA    4
@@ -47,6 +55,13 @@
 #define I2S_BCK    11
 #define I2S_LCK    12
 #define I2S_DIN    13
+
+// ---- Filtro del radar (ajustar aquí si detecta de más o de menos) ----
+#define RADAR_E_MOV     30        // energía mínima de movimiento (0–100) para contar como movimiento real
+#define RADAR_MAX_CM    450       // más lejos que esto se ignora
+#define RADAR_SALIDA_MS 8000      // sin movimiento por este tiempo = la persona se fue
+#define RADAR_MEDIANA   9         // lecturas para la mediana de la distancia (~0,9 s)
+#define RADAR_PASO_CM   35        // cuánto tiene que moverse alguien para tocar una nota
 
 #define NUM_LEDS   48             // 2 anillos de 24: 0-23 melodía, 24-47 armonía
 #define BRILLO_MAX 0.60f          // tope de brillo de los LED (48 LED en blanco a full piden ~3 A)
@@ -383,6 +398,20 @@ portMUX_TYPE muxEst = portMUX_INITIALIZER_UNLOCKED;
 uint32_t ultimoPorFuente[N_FUENTES];
 char ultimoTexto[28] = "esperando cambios";
 
+// ---- Líneas para el monitor (cambios y notas): van por USB y quedan en un anillo para el WiFi ----
+#define N_LINEAS 48
+char lineasMon[N_LINEAS][120];
+volatile uint32_t seqMon = 0;                 // cuántas líneas se han escrito desde que arrancó
+portMUX_TYPE muxMon = portMUX_INITIALIZER_UNLOCKED;
+char telMon[700] = "";                        // última telemetría
+void publicarLinea(const char *l) {
+  Serial.print(l);
+  portENTER_CRITICAL(&muxMon);
+  strlcpy(lineasMon[seqMon % N_LINEAS], l, sizeof(lineasMon[0]));
+  seqMon++;
+  portEXIT_CRITICAL(&muxMon);
+}
+
 // Lo llaman la tarea de sensores y el loop (radar). minMs evita que una fuente se repita muy seguido.
 bool estimular(uint8_t f, int dir, float valor, float fuerza, uint32_t minMs, const char *detalle) {
   uint32_t ahora = millis();
@@ -395,6 +424,11 @@ bool estimular(uint8_t f, int dir, float valor, float fuerza, uint32_t minMs, co
   portEXIT_CRITICAL(&muxEst);
   snprintf(ultimoTexto, sizeof(ultimoTexto), "%s %s", NOMBRE_FUENTE[f], detalle);
   Serial.printf(">> %s %s\n", NOMBRE_FUENTE[f], detalle);
+  // para el monitor web: el mismo estímulo en JSON
+  char l[120];
+  snprintf(l, sizeof(l), "{\"k\":\"e\",\"ms\":%lu,\"f\":%u,\"d\":%d,\"x\":%.3f,\"z\":%.3f,\"txt\":\"%s\"}\n",
+           (unsigned long)ahora, f, dir, isnan(valor) ? 0.0f : valor, fuerza, detalle);
+  publicarLinea(l);
   return true;
 }
 bool sacarEstimulo(Estimulo &e) {
@@ -406,11 +440,11 @@ bool sacarEstimulo(Estimulo &e) {
 }
 
 // ---- cola de notas para los LED (audio → loop) ----
-struct EventoLed { uint8_t fuente; int8_t grado; float vel; };
+struct EventoLed { uint8_t fuente; int8_t grado; float vel; uint8_t pre; };
 EventoLed colaLed[32]; volatile uint8_t colaIn = 0, colaOut = 0;
-static inline void avisarLed(uint8_t fuente, int grado, float vel) {
+static inline void avisarLed(uint8_t fuente, int grado, float vel, uint8_t pre) {
   uint8_t n = (colaIn + 1) & 31;
-  if (n != colaOut) { colaLed[colaIn] = {fuente, (int8_t)grado, vel}; colaIn = n; }
+  if (n != colaOut) { colaLed[colaIn] = {fuente, (int8_t)grado, vel, pre}; colaIn = n; }
 }
 
 // ============================================================
@@ -595,7 +629,7 @@ void pasoMusica() {
     NotaPend &p = pend[i];
     if (p.usada && (int32_t)(M.tick - p.tick) >= 0) {
       notaOn(gradoAMidi(p.grado), p.pre, 1, p.vel, p.pan, p.largo * muestrasPorPaso());
-      avisarLed(p.fuente, p.grado, p.vel);
+      avisarLed(p.fuente, p.grado, p.vel, p.pre);
       p.usada = false;
       M.ultimaNotaTick = M.tick;
     }
@@ -720,14 +754,22 @@ bool escribirReg(TwoWire &w, uint8_t a, uint8_t reg, const uint8_t *buf, uint8_t
   for (uint8_t i = 0; i < n; i++) w.write(buf[i]);
   return w.endTransmission() == 0;
 }
-bool leerSHT40(TwoWire &w, float &t, float &h) {
+static uint8_t crcSht(const uint8_t *d) {           // CRC-8 de Sensirion (polinomio 0x31)
+  uint8_t c = 0xFF;
+  for (int i = 0; i < 2; i++) { c ^= d[i]; for (int b = 0; b < 8; b++) c = (c & 0x80) ? (c << 1) ^ 0x31 : c << 1; }
+  return c;
+}
+// hCruda: la humedad sin recortar (pasa de 100 % cuando el sensor está mojado o condensado)
+bool leerSHT40(TwoWire &w, float &t, float &h, float &hCruda) {
   w.beginTransmission(0x44); w.write(0xFD);
   if (w.endTransmission() != 0) return false;
   delay(10);
   if (w.requestFrom((uint8_t)0x44, (uint8_t)6) != 6) return false;
   uint8_t b[6]; for (int i = 0; i < 6; i++) b[i] = w.read();
+  if (crcSht(b) != b[2] || crcSht(b + 3) != b[5]) return false;   // lectura corrupta: no la uso
   t = -45 + 175.0f * ((b[0] << 8) | b[1]) / 65535.0f;
-  h = constrain(-6 + 125.0f * ((b[3] << 8) | b[4]) / 65535.0f, 0, 100);
+  hCruda = -6 + 125.0f * ((b[3] << 8) | b[4]) / 65535.0f;
+  h = constrain(hCruda, 0, 100);
   return true;
 }
 bool leerAHT21(float &t, float &h) {
@@ -806,20 +848,25 @@ bool leerBMP180(float &t, float &hpa) {
 // lecturas crudas, para la OLED y el serie
 struct Lecturas {
   float t1 = NAN, h1 = NAN, t2 = NAN, h2 = NAN, ta = NAN, ha = NAN, tb = NAN, hpa = NAN, lux = NAN, uvi = 0;
+  float hc1 = NAN, hc2 = NAN;                        // humedad cruda de las sondas, sin recortar
+  uint32_t errSht1 = 0, errSht2 = 0;                 // lecturas fallidas o con CRC malo
   uint16_t tvoc = 0, eco2 = 0;
 } lec;
 
 // ============================================================
 //  RADAR HLK-LD2410C (UART 256000)
 // ============================================================
-struct Radar { bool datos = false; uint8_t estado = 0; uint16_t distMov = 0, distEst = 0, distDet = 0; uint8_t enMov = 0, enEst = 0; uint32_t tUlt = 0; } radar;
+struct Radar {
+  bool datos = false; uint8_t estado = 0; uint16_t distMov = 0, distEst = 0, distDet = 0; uint8_t enMov = 0, enEst = 0; uint32_t tUlt = 0;
+  uint32_t bytes = 0, tramas = 0;                    // diagnóstico: cuánto llega por la UART
+} radar;
 int radarRx = RADAR_A, radarTx = RADAR_B;
 
-void leerRadar() {
+void alimentarRadar(uint8_t b) {
   static uint8_t buf[72]; static int n = 0; static int largo = 0;
   static const uint8_t CAB[4] = {0xF4, 0xF3, 0xF2, 0xF1};
-  while (Serial1.available()) {
-    uint8_t b = Serial1.read();
+  radar.bytes++;
+  do {
     if (n < 4) { if (b == CAB[n]) buf[n++] = b; else n = (b == CAB[0]) ? 1 : 0; continue; }
     buf[n++] = b;
     if (n == 6) { largo = buf[4] | (buf[5] << 8); if (largo < 11 || largo > 60) { n = 0; continue; } }
@@ -830,25 +877,72 @@ void leerRadar() {
         radar.distMov = d[3] | (d[4] << 8); radar.enMov = d[5];
         radar.distEst = d[6] | (d[7] << 8); radar.enEst = d[8];
         radar.distDet = d[9] | (d[10] << 8);
-        radar.datos = true; radar.tUlt = millis();
+        radar.datos = true; radar.tUlt = millis(); radar.tramas++;
       }
       n = 0;
     }
     if (n >= (int)sizeof(buf)) n = 0;
-  }
+  } while (0);
 }
+void leerRadar() { while (Serial1.available()) alimentarRadar((uint8_t)Serial1.read()); }
+
+uint32_t radarBaud = 256000;
 
 void iniciarRadar() {
-  pinMode(PIN_RADAR_OUT, INPUT);
-  for (int intento = 0; intento < 2 && !radar.datos; intento++) {
-    radarRx = intento == 0 ? RADAR_A : RADAR_B; radarTx = intento == 0 ? RADAR_B : RADAR_A;
-    Serial1.begin(256000, SERIAL_8N1, radarRx, radarTx);
-    uint32_t t0 = millis();
-    while (millis() - t0 < 1500 && !radar.datos) { leerRadar(); delay(5); }
-    if (!radar.datos) Serial1.end();
+  pinMode(PIN_RADAR_OUT, INPUT_PULLDOWN);   // si OUT queda al aire, lee «nadie» en vez de ruido
+  // Prueba velocidades y orientación RX/TX hasta encontrar tramas del LD2410 (cabecera F4 F3 F2 F1).
+  // Si no aparece ninguna, muestra los primeros bytes recibidos en hex para saber qué está llegando.
+  // 1) Mide la línea a mano (sin UART): flancos y pulso más corto = duración de un bit → velocidad real
+  for (int pin : {RADAR_A, RADAR_B}) {
+    pinMode(pin, INPUT);
+    delay(2);
+    const uint32_t MHZ = getCpuFrequencyMhz();
+    uint32_t t0 = ESP.getCycleCount(), tUlt = t0, minimo = UINT32_MAX, flancos = 0, enAlto = 0, muestras = 0;
+    int prev = gpio_get_level((gpio_num_t)pin);
+    while (ESP.getCycleCount() - t0 < 300000UL * MHZ) {          // 300 ms
+      int v = gpio_get_level((gpio_num_t)pin);
+      uint32_t c = ESP.getCycleCount();
+      muestras++; enAlto += v;
+      if (v != prev) {
+        uint32_t d = c - tUlt;
+        if (flancos > 0 && d < minimo) minimo = d;
+        tUlt = c; prev = v; flancos++;
+      }
+    }
+    float us = minimo == UINT32_MAX ? 0 : minimo / (float)MHZ;
+    Serial.printf("Linea GPIO%d: %lu flancos en 300 ms, %d%% del tiempo en alto, pulso minimo %.2f us (~%.0f baud)\n",
+                  pin, (unsigned long)flancos, (int)(100.0f * enAlto / muestras), us, us > 0 ? 1e6f / us : 0.0f);
   }
-  if (radar.datos) Serial.printf("Radar: datos por UART (RX GPIO%d, TX GPIO%d)\n", radarRx, radarTx);
-  else Serial.println("Radar: sin datos por UART; uso solo la salida OUT (GPIO10)");
+  // 2) Prueba velocidades y orientación RX/TX
+  const uint32_t BAUDS[] = {256000, 230400, 115200, 460800, 57600, 38400, 19200, 9600};
+  for (uint32_t baud : BAUDS) {
+    for (int intento = 0; intento < 2 && !radar.datos; intento++) {
+      radarRx = intento == 0 ? RADAR_A : RADAR_B; radarTx = intento == 0 ? RADAR_B : RADAR_A;
+      Serial1.begin(baud, SERIAL_8N1, radarRx, radarTx);
+      uint32_t t0 = millis(), by0 = radar.bytes;
+      uint8_t muestra[24]; int nm = 0;
+      while (millis() - t0 < 600 && !radar.datos) {
+        while (Serial1.available() && !radar.datos) {
+          uint8_t b = (uint8_t)Serial1.read();
+          if (nm < 24) muestra[nm++] = b;                         // guarda los primeros bytes para mostrarlos
+          alimentarRadar(b);
+        }
+        delay(5);
+      }
+      Serial.printf("Radar %lu baud, RX GPIO%d: %lu bytes, %s |", (unsigned long)baud, radarRx,
+                    (unsigned long)(radar.bytes - by0), radar.datos ? "TRAMAS OK" : "sin tramas");
+      for (int i = 0; i < nm; i++) Serial.printf(" %02X", muestra[i]);
+      Serial.println();
+      if (radar.datos) { radarBaud = baud; break; }
+      Serial1.end();
+    }
+    if (radar.datos) break;
+  }
+  if (radar.datos) Serial.printf("Radar: datos por UART a %lu baud (RX GPIO%d, TX GPIO%d)\n", (unsigned long)radarBaud, radarRx, radarTx);
+  else {
+    Serial.println("Radar: sin tramas por UART; uso solo la salida OUT (GPIO10)");
+    Serial1.begin(radarBaud, SERIAL_8N1, radarRx, radarTx);
+  }
 }
 
 // ============================================================
@@ -865,8 +959,11 @@ void dibujarOled() {
   oled.printf("Planta %.1f%% %.1f%%\n", isnan(lec.h1) ? 0.0f : lec.h1, isnan(lec.h2) ? 0.0f : lec.h2);
   oled.printf("%.1fC %.1fhPa\n", ctl.temp, isnan(lec.hpa) ? 0.0f : lec.hpa);
   oled.printf("CO2 %u  hum %.0f%%\n", lec.eco2, isnan(lec.ha) ? 0.0f : lec.ha);
-  if (ctl.presencia > 0.5f) oled.printf("Persona a %d cm", radar.distDet);
-  else oled.print("Radar: nadie");
+  bool conDistancia = radar.datos && millis() - radar.tUlt < 2000;
+  if (ctl.presencia > 0.5f) {
+    if (conDistancia) oled.printf("Persona a %d cm", radar.distDet);
+    else oled.print("Persona (OUT, sin dist)");     // sin UART no hay distancia: no inventar 0 cm
+  } else oled.print(conDistancia ? "Radar: nadie" : "Radar: nadie (sin UART)");
   oled.display();
 }
 
@@ -890,8 +987,8 @@ void tareaSensores(void *) {
     uint32_t t0 = millis();
     Control n = ctl;
 
-    if (haySht1) leerSHT40(Wire, lec.t1, lec.h1);
-    if (haySht2) leerSHT40(Wire1, lec.t2, lec.h2);
+    if (haySht1 && !leerSHT40(Wire, lec.t1, lec.h1, lec.hc1)) lec.errSht1++;
+    if (haySht2 && !leerSHT40(Wire1, lec.t2, lec.h2, lec.hc2)) lec.errSht2++;
     if (hayAht) leerAHT21(lec.ta, lec.ha);
     if (hayBmp) leerBMP180(lec.tb, lec.hpa);
     if (hayVeml) leerVEML7700(lec.lux);
@@ -999,12 +1096,10 @@ void mostrarLeds(const uint8_t *grb) {
 //  Dibujo de los anillos
 //  anillo 1: cada nota se enciende con el color de su fuente donde cae en la escala
 //            (una octava = una vuelta) y se apaga en ~1,5 s
-//  anillo 2: color de ambiente (azul de noche, celeste de día) teñido suave por el
-//            color del último estímulo; cada nota lanza una onda que recorre el anillo;
-//            con alguien presente aparece un arco naranjo que crece al acercarse
+//  anillo 2: igual que el anillo 1 (cada nota se enciende donde cae en la escala, con el
+//            color de su fuente), pero sobre el azul del cielo (profundo de noche, celeste de día)
 // ------------------------------------------------------------
 float notaV[24], notaR[24], notaG[24], notaB[24];
-struct Onda { bool viva; float pos, edad, r, g, b, fuerza; } ondas[8];
 float tinteR = 0, tinteG = 70, tinteB = 255, tintePeso = 0;   // color del último estímulo
 float baseR = 0, baseG = 40, baseB = 255;                      // color del anillo 2 (ya mezclado)
 float faseGiro = 0, brilloLed = 0.5f;
@@ -1014,7 +1109,6 @@ const float NOCHE[3] = {20, 0, 255};     // azul profundo
 const float DIA[3]   = {0, 150, 255};    // celeste
 const float PLANTA[3] = {0, 255, 40};    // verde
 float base1R = 0, base1G = 200, base1B = 40;                   // color del anillo 1 (ya mezclado)
-const float ARCO[3]  = {255, 70, 0};     // persona: naranja
 
 static inline int posEnAnillo(int grado) { return (((grado % 6) * 4) + (grado / 6)) % 24; }
 
@@ -1028,6 +1122,11 @@ void dibujarLeds(float dt) {
   // notas nuevas
   while (colaOut != colaIn) {
     EventoLed e = colaLed[colaOut]; colaOut = (colaOut + 1) & 31;
+    // para el monitor web: cada nota que suena (fuente, grado, MIDI, fuerza, timbre)
+    char l[96];
+    snprintf(l, sizeof(l), "{\"k\":\"n\",\"ms\":%lu,\"f\":%u,\"g\":%d,\"m\":%d,\"v\":%.2f,\"p\":%u}\n",
+             (unsigned long)millis(), e.fuente, e.grado, gradoAMidi(e.grado), e.vel, e.pre);
+    publicarLinea(l);
     const uint8_t *c = COLOR_FUENTE[e.fuente];
     int p = posEnAnillo(e.grado);
     for (int d = -1; d <= 1; d++) {
@@ -1040,8 +1139,7 @@ void dibujarLeds(float dt) {
       notaB[q] = (notaB[q] * notaV[q] + c[2] * v) / tot;
       notaV[q] = fminf(tot, 1.0f);
     }
-    for (auto &o : ondas) if (!o.viva) { o = {true, (float)p, 0, (float)c[0], (float)c[1], (float)c[2], fminf(e.vel * 1.5f, 1)}; break; }
-    // las personas ya tienen su arco naranjo: tiñen poco, para que no tape el verde y el azul
+    // las personas tiñen poco el fondo, para que no tapen el verde y el azul
     if (e.fuente != F_RESPIRO) {
       float peso = (e.fuente == F_PERSONA) ? 0.3f : 1.0f;
       if (peso >= tintePeso) { tinteR = c[0]; tinteG = c[1]; tinteB = c[2]; tintePeso = peso; }
@@ -1071,36 +1169,102 @@ void dibujarLeds(float dt) {
   faseGiro += dt * (0.02f + 0.3f * lim01(ctl.movimiento));
   float t = millis() / 1000.0f;
   float respira = 0.85f + 0.15f * sinf(2 * PI * t / 7.0f);
-  float mitadArco = pres * (1.0f + 4.5f * cerca);            // 2 LED lejos → 11 LED pegado (deja ver el azul)
-  float centroArco = 24.0f * faseGiro;
   float caida = powf(0.35f, dt);
-
-  for (auto &o : ondas) if (o.viva) { o.edad += dt; if (o.edad > 1.8f) o.viva = false; }
 
   for (int i = 0; i < 24; i++) {
     // anillo 1: el verde de la planta + las notas encima
     float bv = (0.45f + 0.08f * sinf(2 * PI * (i / 24.0f - faseGiro))) * respira, nv = notaV[i];
     ponerRGB(i, base1R * bv * (1 - nv) + notaR[i] * nv, base1G * bv * (1 - nv) + notaG[i] * nv,
              base1B * bv * (1 - nv) + notaB[i] * nv, brillo);
+    // anillo 2: el azul del cielo + las mismas notas encima (igual que el anillo 1)
+    float bv2 = (0.50f + 0.08f * sinf(2 * PI * (i / 24.0f - faseGiro))) * respira;
+    ponerRGB(24 + i, baseR * bv2 * (1 - nv) + notaR[i] * nv, baseG * bv2 * (1 - nv) + notaG[i] * nv,
+             baseB * bv2 * (1 - nv) + notaB[i] * nv, brillo);
     notaV[i] *= caida;
-
-    // anillo 2
-    float r = baseR, g = baseG, b = baseB;
-    float v = (0.50f + 0.10f * sinf(2 * PI * (i / 24.0f + faseGiro))) * respira;
-    if (mitadArco > 0.05f) {
-      float dd = fabsf(fmodf(i - centroArco + 48.0f, 24.0f)); if (dd > 12) dd = 24 - dd;
-      float a = lim01(mitadArco + 0.5f - dd) * pres;
-      r += (ARCO[0] - r) * a; g += (ARCO[1] - g) * a; b += (ARCO[2] - b) * a; v += 0.4f * a;
-    }
-    for (auto &o : ondas) if (o.viva) {
-      float frente = o.edad * 10.0f;                          // 10 LED por segundo hacia ambos lados
-      float dd = fabsf(fmodf(i - o.pos + 48.0f, 24.0f)); if (dd > 12) dd = 24 - dd;
-      float a = expf(-(dd - frente) * (dd - frente) / 1.5f) * o.fuerza * (1 - o.edad / 1.8f);
-      r += (o.r - r) * a; g += (o.g - g) * a; b += (o.b - b) * a; v += 0.5f * a;
-    }
-    ponerRGB(24 + i, r * lim01(v), g * lim01(v), b * lim01(v), brillo);
   }
   mostrarLeds(pix);
+}
+
+// ============================================================
+//  WIFI: red propia + página + /datos (telemetría y líneas nuevas desde la n.º d)
+// ============================================================
+WebServer servidor(80);
+DNSServer dns;
+
+// teléfonos que ya pasaron del portal al navegador (por IP; se olvidan al reiniciar)
+IPAddress liberados[6]; int nLiberados = 0;
+bool liberado(IPAddress ip) { for (int i = 0; i < nLiberados; i++) if (liberados[i] == ip) return true; return false; }
+void liberar(IPAddress ip) { if (liberado(ip)) return; liberados[nLiberados % 6] = ip; if (nLiberados < 6) nLiberados++; }
+
+void enviarDatos() {
+  uint32_t desde = servidor.hasArg("d") ? strtoul(servidor.arg("d").c_str(), nullptr, 10) : 0;
+  String r; r.reserve(4096);
+  portENTER_CRITICAL(&muxMon);
+  uint32_t hasta = seqMon;
+  if (desde > hasta) desde = 0;                                 // la placa se reinició
+  if (hasta - desde > N_LINEAS) desde = hasta - N_LINEAS;       // lo más viejo ya se perdió
+  portEXIT_CRITICAL(&muxMon);
+  r += "{\"s\":"; r += hasta; r += ",\"t\":";
+  char copia[700]; char lin[120];
+  portENTER_CRITICAL(&muxMon); strlcpy(copia, telMon, sizeof(copia)); portEXIT_CRITICAL(&muxMon);
+  int n = strlen(copia); while (n && (copia[n - 1] == '\n' || copia[n - 1] == '\r')) copia[--n] = 0;
+  r += n ? copia : "null";
+  r += ",\"l\":[";
+  for (uint32_t i = desde; i < hasta; i++) {
+    portENTER_CRITICAL(&muxMon); strlcpy(lin, lineasMon[i % N_LINEAS], sizeof(lin)); portEXIT_CRITICAL(&muxMon);
+    int m = strlen(lin); while (m && (lin[m - 1] == '\n' || lin[m - 1] == '\r')) lin[--m] = 0;
+    if (i > desde) r += ',';
+    r += lin;
+  }
+  r += "]}";
+  servidor.sendHeader("Cache-Control", "no-store");
+  servidor.send(200, "application/json", r);
+}
+
+void iniciarWifi() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(WIFI_NOMBRE, strlen(WIFI_CLAVE) >= 8 ? WIFI_CLAVE : nullptr, 6, 0, 2);   // canal 6, máx. 2 teléfonos
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);           // potencia baja: alcanza para la sala y mete menos ruido al audio
+  // Opción 114 de DHCP (RFC 8910): Android 11+ e iOS 14+ abren la app solos al conectarse
+  {
+    static char uriPortal[] = "http://192.168.4.1/";
+    esp_netif_t *ni = WiFi.AP.netif();
+    if (ni) {
+      esp_netif_dhcps_stop(ni);
+      esp_netif_dhcps_option(ni, ESP_NETIF_OP_SET, ESP_NETIF_CAPTIVEPORTAL_URI, uriPortal, strlen(uriPortal));
+      esp_netif_dhcps_start(ni);
+    }
+  }
+  dns.start(53, "*", WiFi.softAPIP());          // portal cautivo: cualquier dirección lleva a la app
+  // Las direcciones que cada sistema consulta para saber si hay internet. La primera vez respondo «hay portal»
+  // (así la app se abre sola). Cuando el teléfono pide /listo (botón «Abrir en Chrome»), a ese teléfono le
+  // respondo «todo bien»: cierra el portal y usa la red normal, y en el navegador sí hay pantalla completa.
+  servidor.on("/listo", []() { liberar(servidor.client().remoteIP()); servidor.send(200, "text/plain", "ok"); });
+  for (const char *ruta : {"/generate_204", "/gen_204", "/hotspot-detect.html", "/library/test/success.html",
+                           "/connecttest.txt", "/ncsi.txt", "/canonical.html", "/success.txt", "/redirect"})
+    servidor.on(ruta, []() {
+      if (!liberado(servidor.client().remoteIP())) {
+        servidor.sendHeader("Location", "http://192.168.4.1/"); servidor.send(302, "text/plain", ""); return;
+      }
+      String u = servidor.uri();
+      if (u.endsWith("204")) servidor.send(204, "text/plain", "");
+      else if (u.indexOf("hotspot") >= 0 || u.indexOf("success.html") >= 0)
+        servidor.send(200, "text/html", "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>");
+      else if (u == "/connecttest.txt") servidor.send(200, "text/plain", "Microsoft Connect Test");
+      else if (u == "/ncsi.txt") servidor.send(200, "text/plain", "Microsoft NCSI");
+      else servidor.send(200, "text/plain", "success\n");
+    });
+  servidor.on("/", []() {
+    servidor.sendHeader("Content-Encoding", "gzip");
+    servidor.send_P(200, "text/html", (const char *)PAGINA_GZ, PAGINA_GZ_LARGO);
+  });
+  servidor.on("/datos", enviarDatos);
+  servidor.onNotFound([]() {                    // Android/iPhone preguntan por otras páginas: las mando a la app
+    servidor.sendHeader("Location", "http://192.168.4.1/");
+    servidor.send(302, "text/plain", "");
+  });
+  servidor.begin();
+  Serial.printf("WiFi: red «%s» lista, app en http://%s/\n", WIFI_NOMBRE, WiFi.softAPIP().toString().c_str());
 }
 
 // ============================================================
@@ -1135,6 +1299,7 @@ void setup() {
                 hayAht ? "OK" : "--", haySht1 ? "OK" : "--", haySht2 ? "OK" : "--");
 
   iniciarRadar();
+  iniciarWifi();
 
   i2s.setPins(I2S_BCK, I2S_LCK, I2S_DIN);
   if (!i2s.begin(I2S_MODE_STD, SR, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO))
@@ -1151,7 +1316,8 @@ void setup() {
   M.c = ctl;
   baseR = NOCHE[0] + (DIA[0] - NOCHE[0]) * ctl.luz; baseG = NOCHE[1] + (DIA[1] - NOCHE[1]) * ctl.luz;
   baseB = NOCHE[2] + (DIA[2] - NOCHE[2]) * ctl.luz;
-  xTaskCreatePinnedToCore(tareaAudio, "audio", 8192, nullptr, 10, nullptr, 0);
+  // el audio va en el núcleo 1: el WiFi vive en el 0 y no le roba tiempo
+  xTaskCreatePinnedToCore(tareaAudio, "audio", 8192, nullptr, 10, nullptr, 1);
 }
 
 void loop() {
@@ -1165,12 +1331,34 @@ void loop() {
   leerRadar();
   bool salidaOut = digitalRead(PIN_RADAR_OUT);
   bool datosFrescos = radar.datos && millis() - radar.tUlt < 2000;
-  bool presCruda = datosFrescos ? radar.estado != 0 : salidaOut;
-  float dist = radar.distDet;
+  // Filtro: el LD2410C ve objetos quietos (mesa, protoboard, paredes) como «presencia estática» y su distancia
+  // salta de lectura en lectura. Una persona siempre se mueve algo, un mueble nunca: cuento como persona
+  // solo si hubo movimiento real hace poco, y la distancia es la mediana de las últimas lecturas, suavizada.
+  static uint32_t tramasVistas = 0, tUltMov = 0;
+  static uint8_t ventanaMov = 0;                    // un bit por lectura: 1 = había movimiento
+  static float histDist[RADAR_MEDIANA]; static int nDist = 0, iDist = 0;
+  static float distFilt = 0;
+  if (datosFrescos && radar.tramas != tramasVistas) {
+    tramasVistas = radar.tramas;
+    bool mov = (radar.estado & 1) && radar.enMov >= RADAR_E_MOV && radar.distMov <= RADAR_MAX_CM;
+    ventanaMov = (ventanaMov << 1) | (mov ? 1 : 0);
+    if (mov) tUltMov = millis();
+    if (radar.estado != 0 && radar.distDet > 0 && radar.distDet <= RADAR_MAX_CM) {
+      histDist[iDist] = radar.distDet; iDist = (iDist + 1) % RADAR_MEDIANA; if (nDist < RADAR_MEDIANA) nDist++;
+      float o[RADAR_MEDIANA]; memcpy(o, histDist, sizeof(float) * nDist);
+      for (int a = 1; a < nDist; a++) for (int b = a; b > 0 && o[b] < o[b - 1]; b--) { float x = o[b]; o[b] = o[b - 1]; o[b - 1] = x; }
+      float med = o[nDist / 2];
+      distFilt = distFilt <= 0 ? med : distFilt + (med - distFilt) * 0.25f;
+    }
+  }
+  int movRecientes = __builtin_popcount(ventanaMov & 0x3F);          // de las últimas 6 lecturas
+  bool presCruda = datosFrescos ? (presente ? millis() - tUltMov < RADAR_SALIDA_MS : movRecientes >= 4) : salidaOut;
+  bool moviendose = (ventanaMov & 1) && millis() - tUltMov < 300;
+  float dist = distFilt;
   if (!datosFrescos && millis() - tRadarRe > 5000 && millis() - radar.tUlt > 5000) {   // sin datos: prueba RX/TX cruzados
     tRadarRe = millis();
     int t = radarRx; radarRx = radarTx; radarTx = t;
-    Serial1.end(); Serial1.begin(256000, SERIAL_8N1, radarRx, radarTx);
+    Serial1.end(); Serial1.begin(radarBaud, SERIAL_8N1, radarRx, radarTx);
   }
 
   // presencia con antirrebote: el estado nuevo tiene que durar 0,7 s
@@ -1181,9 +1369,9 @@ void loop() {
     else          { estimular(F_SEVA, -1, distRef, 0.5f, 1500, ""); }
   }
   if (presente && datosFrescos) {
-    float mov = (radar.estado & 1) ? radar.enMov : 0;
-    // cada 30 cm de desplazamiento = una nota (acercarse sube, alejarse baja)
-    if (fabsf(dist - distRef) >= 30) {
+    float mov = moviendose ? radar.enMov : 0;
+    // cada RADAR_PASO_CM de desplazamiento real = una nota (acercarse sube, alejarse baja)
+    if (moviendose && fabsf(dist - distRef) >= RADAR_PASO_CM) {
       int dir = dist < distRef ? 1 : -1;
       snprintf(txt, sizeof(txt), "%s %d cm", dir > 0 ? "se acerca" : "se aleja", (int)dist);
       if (estimular(F_PERSONA, dir, dist, lim01(mov / 100.0f), 450, txt)) distRef = dist;
@@ -1194,7 +1382,7 @@ void loop() {
     enMovSuave += (mov - enMovSuave) * 0.02f;
   }
   float cerca = presente ? lim01(1.0f - dist / 400.0f) : 0;
-  float movN = presente && datosFrescos && (radar.estado & 1) ? radar.enMov / 100.0f : 0;
+  float movN = presente && datosFrescos && moviendose ? radar.enMov / 100.0f : 0;
   ctl.presencia += ((presente ? 1.0f : 0.0f) - ctl.presencia) * 0.05f;
   ctl.movimiento += (movN - ctl.movimiento) * 0.05f;
   ctl.cercania += (cerca - ctl.cercania) * 0.05f;
@@ -1204,6 +1392,40 @@ void loop() {
   if (ahora - tLed >= 25) {
     float dt = (ahora - tLed) / 1000.0f; if (dt > 0.2f) dt = 0.2f;
     tLed = ahora; dibujarLeds(dt);
+  }
+
+  // ---- app del teléfono por WiFi ----
+  dns.processNextRequest();
+  servidor.handleClient();
+
+  // ---- telemetría para el monitor (una línea JSON cada 250 ms, por USB y WiFi) ----
+  static uint32_t tTel = 0;
+  if (ahora - tTel >= 250) {
+    tTel = ahora;
+    char j[640]; int p = 0;
+    auto num = [&](const char *k, float v, int dec) {
+      if (isnan(v)) p += snprintf(j + p, sizeof(j) - p, "\"%s\":null,", k);
+      else p += snprintf(j + p, sizeof(j) - p, "\"%s\":%.*f,", k, dec, v);
+    };
+    p += snprintf(j + p, sizeof(j) - p, "{\"k\":\"t\",\"ms\":%lu,", (unsigned long)ahora);
+    num("lux", lec.lux, 1); num("uv", lec.uvi, 2);
+    num("t1", lec.t1, 2); num("h1", lec.hc1, 2); num("t2", lec.t2, 2); num("h2", lec.hc2, 2);
+    num("ta", lec.ta, 2); num("ha", lec.ha, 2); num("tb", lec.tb, 2); num("hpa", lec.hpa, 2);
+    p += snprintf(j + p, sizeof(j) - p, "\"e1\":%lu,\"e2\":%lu,\"co2\":%u,\"tvoc\":%u,",
+                  (unsigned long)lec.errSht1, (unsigned long)lec.errSht2, lec.eco2, lec.tvoc);
+    p += snprintf(j + p, sizeof(j) - p,
+                  "\"r\":{\"uart\":%d,\"by\":%lu,\"fr\":%lu,\"st\":%u,\"dm\":%u,\"em\":%u,\"de\":%u,\"ee\":%u,\"dc\":%u,\"dd\":%d,\"mv\":%d,\"out\":%d,\"rx\":%d,\"pres\":%d},",
+                  datosFrescos, (unsigned long)radar.bytes, (unsigned long)radar.tramas, radar.estado, radar.distMov,
+                  radar.enMov, radar.distEst, radar.enEst, radar.distDet, (int)distFilt, moviendose, salidaOut, radarRx, presente);
+    p += snprintf(j + p, sizeof(j) - p,
+                  "\"c\":{\"luz\":%.3f,\"uv\":%.3f,\"agua\":%.3f,\"temp\":%.2f,\"aire\":%.3f,\"hum\":%.3f,\"pres\":%.3f,\"mov\":%.3f,\"cer\":%.3f},",
+                  ctl.luz, ctl.uv, ctl.agua, ctl.temp, ctl.aire, ctl.humAmb, ctl.presencia, ctl.movimiento, ctl.cercania);
+    p += snprintf(j + p, sizeof(j) - p, "\"bpm\":%.1f,\"der\":%d,\"vo\":%d,\"cpu\":%d,\"wifi\":%d}\n",
+                  M.bpm, deriva, (int)vocesSonando, (int)(cargaCPU * 100), WiFi.softAPgetStationNum());
+    if (Serial) Serial.write((const uint8_t *)j, p);
+    portENTER_CRITICAL(&muxMon);
+    strlcpy(telMon, j, sizeof(telMon));
+    portEXIT_CRITICAL(&muxMon);
   }
 
   // ---- informe por serie ----

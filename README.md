@@ -36,11 +36,35 @@ hardware/
   kicad/          Placas en KiCad 9 (cerebro_v6.1, control_v6.1, placa1_v4)
   fabricacion/    Un ZIP de Gerber + taladros por placa, listo para JLCPCB, y renders de frente y atrás
   biblioteca/     GCLab.pretty con la huella corregida del WS2812B 6028 inverso
-firmware/         Sketches de Arduino para ESP32-S3 (pruebas por placa y los dos sintetizadores)
+firmware/         Sketches de Arduino para ESP32-S3 (pruebas por placa y los sintetizadores, ver abajo)
+monitor_web/      La app del teléfono que sirve la Placa 1 (index.html) y el script que la mete en el firmware
 docs/
   PINOUT.md       Conexiones, pines del ESP32-S3, cable entre placas, teclado, LEDs y multiplexores
   montaje/        Diagramas de conexión del módulo MCP23017 con el teclado
 ```
+
+## Códigos
+
+| Sketch | Placa | Qué hace |
+|---|---|---|
+| `synth_cerebro` | Cerebro | Synth polifónico de 8 voces con 5 sonidos (pad, coro, flauta, gotas, piano eléctrico) y arpegiador |
+| `organo_rock` | Cerebro | Órgano de ruedas fónicas (9 barras, percusión, saturación y Leslie) más una voz solista; modo guía para practicar solos |
+| `pads_magicos` | Cerebro | 5 pads con técnicas distintas (aditiva, coro de senos, wavefolder, granular, phaser) para acompañar a la Placa 1 |
+| `synth_ambiente_placa1` | Placa 1 | Synth ambiental: cada cambio del entorno (radar, luz, plantas, aire, UV) es una nota con su sonido y su color |
+| `synth_continuo` | Placa 1 | Cada variable mueve una «perilla» del sonido en continuo: luz → altura y brillo, humedad → reverb, CO₂ → coro, presión → sub, temperatura → calidez y tempo |
+| `prueba_cerebro`, `prueba_control`, `prueba_placa1` | Cada una | Pruebas para revisar una placa recién soldada |
+
+Los de la Cerebro se cargan en su ESP32-S3 (la Control se lee desde ahí por el cable de 10 hilos). Los de la Placa 1,
+en el ESP32-S3 SuperMini de esa placa. Bibliotecas: Adafruit GFX, Adafruit SSD1306 y Adafruit NeoPixel; el resto viene
+con el núcleo Arduino-ESP32.
+
+### La app del teléfono
+
+`synth_ambiente_placa1` y `synth_continuo` crean una red WiFi abierta, «Experimental Synth». Al conectarte, la app se
+abre sola (portal cautivo, `http://192.168.4.1/`) y muestra cada sensor en vivo y las notas que suenan. La página va
+guardada comprimida dentro del firmware (`pagina.h`): si cambias `monitor_web/index.html`, corre
+`python monitor_web/empaquetar.py` y vuelve a compilar. Desde Chrome en un computador también se puede abrir
+`index.html` y conectarse por USB.
 
 ## Fabricar
 

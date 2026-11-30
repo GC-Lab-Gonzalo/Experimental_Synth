@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#F5F0E6">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Experimental Synth">
+<title>Experimental Synth</title>
+<style>
+  :root { --fondo:#F5F0E6; --tinta:#2B261E; --tinta2:#7A7062; --lapiz:rgba(43,38,30,.14); }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: var(--fondo); }
+  body { color: var(--tinta); font-family: Georgia, "Iowan Old Style", "Times New Roman", serif; }
+  #papel { position: fixed; inset: 0; pointer-events: none; }
+  .app { position: relative; height: 100dvh; display: flex; flex-direction: column;
+    padding: max(8px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
+  header { display: flex; align-items: center; gap: 9px; flex: none; padding-bottom: 2px; }
+  h1 { font-size: 16px; font-weight: 400; margin: 0; white-space: nowrap; }
+  .punto { width: 7px; height: 7px; border-radius: 50%; background: var(--tinta2); opacity: .45; flex: none; }
+  .punto.vivo { background: #4C9A55; opacity: 1; }
+  .bt { margin-left: auto; display: flex; gap: 2px; }
+  button { font: inherit; font-size: 13px; color: var(--tinta2); background: transparent; border: none; padding: 4px 7px; cursor: pointer; white-space: nowrap; }
+  button[aria-pressed="true"] { color: var(--tinta); text-decoration: underline; text-underline-offset: 4px; }
+  #btnUsb { display: none; }
+
+  /* el radar al centro y las otras ocho ondas alrededor */
+  #ondas { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1fr);
+    grid-template-rows: minmax(0, .85fr) minmax(0, 1.7fr) minmax(0, .85fr); gap: 6px 22px; padding: 4px 0; }
+  .onda.radar { grid-column: 2; grid-row: 2; }
+  .onda.radar .cab { justify-content: center; }
+  .onda.radar .v { margin-left: 0; }
+  .onda { position: relative; min-height: 0; display: flex; flex-direction: column; cursor: pointer; }
+  .onda .cab { display: flex; align-items: baseline; gap: 8px; flex: none; line-height: 1.1; }
+  .onda .n { font-size: 12.5px; color: var(--tinta2); white-space: nowrap; }
+  .onda .v { font-size: clamp(15px, 3.4vmin, 24px); font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: auto; transition: color 1.2s; }
+  .onda .v.mal { color: #B3412E; }
+  .onda .lienzo { position: relative; flex: 1 1 auto; min-height: 0; }
+  .onda canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+
+  .pie { flex: none; display: flex; gap: 14px; align-items: baseline; font-size: 13px; min-height: 20px; white-space: nowrap; overflow: hidden; }
+  .pie .que { overflow: hidden; text-overflow: ellipsis; color: var(--tinta); }
+  .pie .diag { margin-left: auto; color: var(--tinta2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+  .pie .diag.mal { color: #B3412E; }
+  #aviso { position: absolute; left: 50%; top: 42px; transform: translateX(-50%); background: var(--tinta); color: var(--fondo); font-size: 13px; padding: 8px 12px; max-width: 90%; display: none; z-index: 3; }
+  @media (orientation: portrait) {
+    #ondas { gap: 10px 12px; }
+    .onda .cab { flex-direction: column; align-items: flex-start; gap: 0; }
+    .onda .v { margin-left: 0; font-size: clamp(14px, 4.2vw, 19px); }
+    .onda.radar .cab { align-items: center; }
+    .pie { flex-direction: column; gap: 0; white-space: normal; }
+    .pie .diag { margin-left: 0; }
+  }
+</style>
+</head>
+<body>
+<canvas id="papel"></canvas>
+<div class="app">
+  <header>
+    <span class="punto" id="punto"></span>
+    <h1>Experimental Synth</h1>
+    <div class="bt">
+      <button id="btnUsb">usb</button>
+      <button id="btnSonido" aria-pressed="false">sonido</button>
+      <button id="btnPrueba" aria-pressed="false">prueba</button>
+      <button id="btnPantalla" aria-label="Pantalla completa">⤢</button>
+    </div>
+  </header>
+  <div id="ondas"></div>
+  <div class="pie"><span class="que" id="pieQue">buscando la placa…</span><span class="diag" id="diag"></span></div>
+  <div id="aviso"></div>
+</div>
+<script>
+// =====================================================================
+//  DATOS FIJOS (iguales al firmware synth_ambiente_placa1)
+// =====================================================================
+const FUENTES = [
+  ['persona', '#C2410C'], ['llega alguien', '#B42318'], ['se va', '#6D28D9'], ['más luz', '#B7791F'], ['menos luz', '#1D4ED8'],
+  ['planta 1', '#2E7D32'], ['planta 2', '#5F8F0E'], ['temperatura', '#B0185B'], ['aire', '#0F766E'], ['uv', '#7C3AED'],
+  ['presión', '#3730A3'], ['humedad', '#0369A1'], ['respiro', '#7A7466'],
+].map(([n, c]) => ({ n, c }));
+const ESCALA = [0, 2, 4, 5, 7, 9];
+const gradoAMidi = g => { g = Math.max(0, g); return 40 + 12 * Math.floor(g / 6) + ESCALA[g % 6]; };
+const fmt = (v, d = 1) => v == null || isNaN(v) ? '—' : Number(v).toLocaleString('es-CL', { minimumFractionDigits: d, maximumFractionDigits: d });
+const prom = a => { const v = a.filter(x => x != null && !isNaN(x)); return v.length ? v.reduce((p, q) => p + q, 0) / v.length : null; };
+const lim01 = x => x < 0 ? 0 : x > 1 ? 1 : x;
+const pig = (h, a) => { const n = parseInt(h.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
+
+// valor() = la misma variable que el firmware vigila; u = cuánto tiene que cambiar para sonar
+const SENALES = [
+  { id: 'radar', n: 'persona', c: FUENTES[0].c, f: [0, 1, 2], u: 8, fijo: [0, 600],
+    valor: t => t.r && t.r.uart && t.r.pres ? t.r.dd : null,
+    texto: t => !t.r ? '—' : t.r.uart ? (t.r.pres ? t.r.dd + ' cm' : 'nadie') : (t.r.out ? 'sin distancia' : 'nadie') },
+  { id: 'luz', n: 'luz', c: FUENTES[3].c, f: [3, 4], u: .0086, span: .4, valor: t => t.lux == null ? null : Math.log10(t.lux + 1), texto: t => fmt(t.lux, 0) + ' lx' },
+  { id: 'h1', n: 'planta 1', c: FUENTES[5].c, f: [5], u: .05, span: 1.5, valor: t => t.t1, texto: t => fmt(t.t1, 2) + ' °C' },
+  { id: 'h2', n: 'planta 2', c: FUENTES[6].c, f: [6], u: .05, span: 1.5, valor: t => t.t2, texto: t => fmt(t.t2, 2) + ' °C' },
+  { id: 'temp', n: 'temperatura', c: FUENTES[7].c, f: [7], u: .05, span: 2, valor: t => t.ta ?? t.tb, texto: t => fmt(t.ta ?? t.tb, 1) + ' °C' },
+  { id: 'co2', n: 'aire', c: FUENTES[8].c, f: [8], u: 80, span: 120, valor: t => t.co2 || null, texto: t => fmt(t.co2, 0) + ' ppm' },
+  { id: 'hum', n: 'humedad', c: FUENTES[11].c, f: [11], u: .2, span: 6, valor: t => t.ha, texto: t => fmt(t.ha, 1) + ' %' },
+  { id: 'uv', n: 'uv', c: FUENTES[9].c, f: [9], u: .15, span: 1.2, valor: t => t.uv, texto: t => fmt(t.uv, 2) },
+  { id: 'hpa', n: 'presión', c: FUENTES[10].c, f: [10], u: .3, span: 1.5, valor: t => t.hpa, texto: t => fmt(t.hpa, 1) + ' hPa' },
+];
+
+// =====================================================================
+//  ESTADO
+// =====================================================================
+const hist = {}; SENALES.forEach(s => hist[s.id] = []);
+const eventos = [], ref = {}, escala = {};
+let tel = null, telPrev = null, tTel = 0, tramasSeg = null, desfase = null;
+const VENTANA = 90;
+let modo = 'nada', tVivo = 0, semilla = 1, inicioDatos = null;
+const ahora = () => performance.now() / 1000;
+
+function recortar() {
+  const lim = ahora() - VENTANA - 10;
+  for (const k in hist) { const h = hist[k]; while (h.length && h[0][0] < lim) h.shift(); }
+  while (eventos.length && eventos[0].t < lim) eventos.shift();
+}
+function horaDe(o) { const t = ahora(); return o.ms == null || desfase == null ? t : Math.min(t, desfase + o.ms / 1000); }
+function recibirLinea(l) { l = l.trim(); if (l[0] === '{') try { recibir(JSON.parse(l)); } catch (e) {} }
+function recibir(o) {
+  if (o.k === 't') {
+    const t = ahora();
+    if (o.ms != null) { const d = t - o.ms / 1000; if (desfase == null || d < desfase || d - desfase > 3) desfase = d; }
+    if (tel && tel.r && o.r && t - tTel > .2) tramasSeg = Math.max(0, (o.r.fr - tel.r.fr) / (t - tTel));
+    telPrev = tel; tel = o; tTel = t; tVivo = t;
+    if (inicioDatos == null) inicioDatos = t;
+    for (const s of SENALES) {
+      const v = s.valor(o);
+      if (s.id !== 'radar' && v != null && !isNaN(v) && (ref[s.id] == null || Math.abs(v - ref[s.id]) >= s.u)) ref[s.id] = v;   // = detectar() del firmware
+      hist[s.id].push([t, v, ref[s.id] ?? null]);
+    }
+    if (Math.random() < .04) recortar();
+  } else if (o.k === 'e') {
+    const ev = { t: horaDe(o), f: o.f, d: o.d, x: o.x, txt: o.txt || '', notas: [], sem: semilla++ };
+    eventos.push(ev);
+    if (o.f === 0 || o.f === 1) ref.radar = o.x; else if (o.f === 2) ref.radar = null;
+    pintarPie(ev);
+    const cel = celdas.find(C => C.s.f.includes(o.f));
+    if (cel) { cel.v.style.color = pig(FUENTES[o.f].c, 1); clearTimeout(cel.tc); cel.tc = setTimeout(() => cel.v.style.color = '', 1500); }
+  } else if (o.k === 'n') {
+    const n = { t: horaDe(o), f: o.f, v: o.v, p: o.p, sem: semilla++ };
+    for (let i = eventos.length - 1; i >= 0; i--) {
+      const ev = eventos[i];
+      if (n.t - ev.t > 6) break;
+      if (ev.f === n.f) { ev.notas.push(n); break; }
+    }
+    if (sonido.activo) sonido.nota(o.m ?? gradoAMidi(o.g), o.p, o.v, o.f);
+  }
+}
+
+// =====================================================================
+//  CONEXIÓN: WiFi (la placa sirve esta página), USB (computador) o prueba
+// =====================================================================
+let siguiente = 0, wifiActivo = false;
+async function sondearWifi() {
+  if (!location.protocol.startsWith('http')) return;
+  try {
+    const r = await fetch('/datos?d=' + siguiente, { cache: 'no-store' });
+    if (!r.ok) throw 0;
+    const j = await r.json();
+    if (modo !== 'prueba') { modo = 'wifi'; wifiActivo = true; }
+    if (modo === 'wifi') { if (j.s < siguiente) siguiente = 0; if (j.t) recibir(j.t); (j.l || []).forEach(recibir); siguiente = j.s; }
+    setTimeout(sondearWifi, 250);
+  } catch (e) { setTimeout(sondearWifi, wifiActivo ? 1000 : 3000); }
+}
+let puerto = null, lector = null;
+async function conectarUsb() {
+  if (puerto) { try { await lector.cancel(); await puerto.close(); } catch (e) {} puerto = null; modo = 'nada'; return; }
+  try { puerto = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x303A }] }); await puerto.open({ baudRate: 115200 }); } catch (e) { puerto = null; return; }
+  detenerPrueba(); modo = 'usb'; document.getElementById('btnUsb').setAttribute('aria-pressed', 'true');
+  const dec = new TextDecoderStream(); puerto.readable.pipeTo(dec.writable).catch(() => {});
+  lector = dec.readable.getReader(); let resto = '';
+  try { for (;;) { const { value, done } = await lector.read(); if (done) break; resto += value; const ls = resto.split('\n'); resto = ls.pop(); ls.forEach(recibirLinea); } } catch (e) {}
+  puerto = null; modo = 'nada'; document.getElementById('btnUsb').setAttribute('aria-pressed', 'false');
+}
+
+// =====================================================================
+//  PAPEL DE ACUARELA: grano y fibras, dibujado una vez
+// =====================================================================
+function pintarPapel() {
+  const cv = document.getElementById('papel'), w = innerWidth, h = innerHeight;
+  cv.width = w; cv.height = h; cv.style.width = w + 'px'; cv.style.height = h + 'px';
+  const ctx = cv.getContext('2d'), img = ctx.createImageData(w, h), d = img.data;
+  for (let i = 0; i < d.length; i += 4) { const v = 120 + Math.random() * 100; d[i] = v; d[i + 1] = v * .95; d[i + 2] = v * .85; d[i + 3] = 9; }
+  ctx.putImageData(img, 0, 0);
+  ctx.strokeStyle = 'rgba(110,85,50,.06)'; ctx.lineWidth = .6;
+  for (let k = 0; k < (w * h) / 2200; k++) {
+    const x = Math.random() * w, y = Math.random() * h, a = Math.random() * 6.3, l = 5 + Math.random() * 16;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.quadraticCurveTo(x + Math.cos(a) * l * .5 + 2, y + Math.sin(a) * l * .5, x + Math.cos(a) * l, y + Math.sin(a) * l); ctx.stroke();
+  }
+}
+
+// =====================================================================
+//  LAS NUEVE ONDAS
+// =====================================================================
+const celdas = SENALES.map(s => {
+  const div = document.createElement('div');
+  div.className = 'onda' + (s.id === 'radar' ? ' radar' : '');
+  div.innerHTML = `<div class="cab"><span class="n">${s.n}</span><span class="v">—</span></div><div class="lienzo"><canvas></canvas></div>`;
+  document.getElementById('ondas').appendChild(div);
+  div.addEventListener('click', () => { if (modo === 'prueba') provocar(s.id); });
+  return { s, div, cv: div.querySelector('canvas'), v: div.querySelector('.v'), n: div.querySelector('.n') };
+});
+function lienzo(cv) {
+  const dpr = devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+  const ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+  return { ctx, w, h };
+}
+function rnd(s) { const x = Math.sin(s * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); }
+// mancha de acuarela: capas irregulares con el borde más marcado, como pigmento que se seca
+function mancha(ctx, x, y, r, col, a, s) {
+  for (let capa = 0; capa < 3; capa++) {
+    ctx.beginPath();
+    const n = 10, rr = r * (1 - capa * .22);
+    for (let i = 0; i <= n; i++) {
+      const ang = i / n * Math.PI * 2, k = .72 + rnd(s * 13 + i * 7 + capa * 31) * .56;
+      const px = x + Math.cos(ang) * rr * k, py = y + Math.sin(ang) * rr * k * .85;
+      if (i === 0) ctx.moveTo(px, py);
+      else { const am = (i - .5) / n * Math.PI * 2, km = .8 + rnd(s * 17 + i * 3 + capa) * .45; ctx.quadraticCurveTo(x + Math.cos(am) * rr * km * 1.08, y + Math.sin(am) * rr * km * .92, px, py); }
+    }
+    ctx.closePath();
+    ctx.fillStyle = pig(col, a * (capa === 0 ? .5 : .7)); ctx.fill();
+    if (capa === 0) { ctx.strokeStyle = pig(col, a * .85); ctx.lineWidth = .9; ctx.stroke(); }
+  }
+}
+// ---- el radar, visto desde el instrumento: abanico de ±60° con anillos cada metro ----
+// El LD2410C mide distancia pero no dirección: lo detectado es una banda a esa distancia en todo el abanico.
+const RADAR_MAX = 450, ABRE = Math.PI / 3;
+function pintarRadar(C) {
+  const { ctx, w, h } = lienzo(C.cv);
+  if (h < 20 || w < 20) return;
+  const col = C.s.c, cx = w / 2, cy = h - 4;
+  const R = Math.min(h - 12, (w / 2 - 6) / Math.sin(ABRE));
+  const rad = cm => R * Math.sqrt(Math.max(0, Math.min(cm, RADAR_MAX)) / RADAR_MAX);   // raíz: abre la zona cercana, donde pasa casi todo
+  const k = R / RADAR_MAX;
+  const a0 = -Math.PI / 2 - ABRE, a1 = -Math.PI / 2 + ABRE, t1 = ahora();
+  const arco = (r, lw, estilo) => { ctx.beginPath(); ctx.arc(cx, cy, Math.max(1, r), a0, a1); ctx.lineWidth = lw; ctx.strokeStyle = estilo; ctx.stroke(); };
+  // el abanico: aguada muy clara + bordes y anillos a lápiz
+  ctx.beginPath(); ctx.moveTo(cx, cy); ctx.arc(cx, cy, R, a0, a1); ctx.closePath();
+  const gr = ctx.createRadialGradient(cx, cy, 0, cx, cy, R);
+  gr.addColorStop(0, pig(col, .07)); gr.addColorStop(1, pig(col, .015)); ctx.fillStyle = gr; ctx.fill();
+  ctx.strokeStyle = 'rgba(43,38,30,.16)'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(cx + Math.cos(a0) * R, cy + Math.sin(a0) * R); ctx.lineTo(cx, cy); ctx.lineTo(cx + Math.cos(a1) * R, cy + Math.sin(a1) * R); ctx.stroke();
+  arco(R, 1, 'rgba(43,38,30,.12)');
+  // rastro de los últimos 12 s: bandas que se van secando
+  const datos = hist.radar;
+  for (let i = datos.length - 1; i >= 0; i--) {
+    const p = datos[i], edad = t1 - p[0];
+    if (edad > 12) break;
+    if (p[1] == null || i % 2) continue;
+    arco(rad(p[1]), 10, pig(col, .05 * (1 - edad / 12)));
+  }
+  // lo que hay ahora: banda de acuarela en varias pasadas + trazo de tinta
+  const r = tel && tel.r;
+  if (r && r.uart && r.pres && r.dd > 0) {
+    const rr = rad(r.dd), grosor = Math.max(8, R * .09);
+    for (let q = 0; q < 4; q++) arco(rr + (rnd(q + Math.floor(t1 * 2)) - .5) * 3, grosor * (.55 + .45 * rnd(q * 7 + 1)), pig(col, .1));
+    arco(rr, 1.6, pig(col, .9));
+    if (r.mv) {                                           // se está moviendo: ondas finas que salen de la banda
+      for (let q = 0; q < 3; q++) { const f = ((t1 * .9 + q / 3) % 1); arco(rr + f * R * .12, 1, pig(col, .45 * (1 - f))); }
+    }
+  }
+  // llegadas, notas y salidas
+  for (const ev of eventos) {
+    if (!C.s.f.includes(ev.f)) continue;
+    const edad = t1 - ev.t; if (edad > 12) continue;
+    const re = rad(ev.x || 0);
+    if (ev.f === 1 && edad < 2.5) {                       // llegó alguien: un anillo que se abre
+      const f = edad / 2.5; arco(re + f * R * .35, 2.5 * (1 - f) + .5, pig(FUENTES[1].c, .7 * (1 - f)));
+    } else if (ev.f === 2 && edad < 2.5) {                // se fue: el anillo se cierra y se borra
+      const f = edad / 2.5; arco(re * (1 - f * .4), 2 * (1 - f) + .3, pig(FUENTES[2].c, .6 * (1 - f)));
+    } else if (ev.f === 0) {                              // tocó notas: una mancha sobre la banda, se seca
+      const ang = a0 + (.15 + .7 * rnd(ev.sem)) * (a1 - a0), fresca = Math.max(0, 1 - edad / 3.5);
+      mancha(ctx, cx + Math.cos(ang) * re, cy + Math.sin(ang) * re, Math.min(14, 5 + R * .04) * (1 + fresca * .5), col, .18 + .35 * fresca, ev.sem);
+    }
+  }
+  // el instrumento
+  ctx.beginPath(); ctx.arc(cx, cy, 5, Math.PI, 0); ctx.fillStyle = 'rgba(43,38,30,.75)'; ctx.fill();
+}
+
+function pintarOnda(C) {
+  if (C.s.id === 'radar') { pintarRadar(C); return; }
+  const { s, cv } = C, { ctx, w, h } = lienzo(cv);
+  if (h < 10 || w < 10) return;
+  const datos = hist[s.id];
+  // la ventana crece con los datos: al arrancar las ondas ya ocupan todo el ancho
+  const t1 = ahora(), vent = Math.max(20, Math.min(VENTANA, t1 - (inicioDatos ?? t1))), t0 = t1 - vent, X = t => (t - t0) / vent * w;
+  // escala vertical que se acomoda despacio (sin saltos)
+  let lo, hi;
+  if (s.fijo) [lo, hi] = s.fijo;
+  else {
+    let a = Infinity, b = -Infinity;
+    for (const p of datos) if (p[0] >= t0 && p[1] != null) { a = Math.min(a, p[1]); b = Math.max(b, p[1]); }
+    if (a === Infinity) { a = 0; b = 1; }
+    const sp = Math.max(b - a, s.span), m = (a + b) / 2;
+    const e = escala[s.id] || (escala[s.id] = { lo: m - sp * .62, hi: m + sp * .62 });
+    e.lo += (m - sp * .62 - e.lo) * .08; e.hi += (m + sp * .62 - e.hi) * .08;
+    lo = e.lo; hi = e.hi;
+  }
+  const pad = Math.max(6, h * .12);
+  const Y = v => s.fijo ? pad + (v - lo) / (hi - lo) * (h - 2 * pad) : h - pad - (v - lo) / (hi - lo) * (h - 2 * pad);
+  const base = s.fijo ? 0 : h;
+  // aguada: cuatro pasadas levemente corridas dan el borde irregular de la acuarela
+  for (let k = 0; k < 4; k++) {
+    const dy = (k - 1.5) * Math.max(1, h * .012);
+    ctx.beginPath(); let pl = false, xi = 0, xu = 0;
+    for (const p of datos) {
+      if (p[0] < t0 - 1 || p[1] == null) { if (pl) { ctx.lineTo(xu, base); ctx.lineTo(xi, base); ctx.closePath(); pl = false; } continue; }
+      const x = X(p[0]), y = Y(p[1]) + dy + Math.sin(p[0] * 2.3 + k) * .6;
+      if (!pl) { ctx.moveTo(x, base); ctx.lineTo(x, y); xi = x; pl = true; } else ctx.lineTo(x, y);
+      xu = x;
+    }
+    if (pl) { ctx.lineTo(xu, base); ctx.lineTo(xi, base); ctx.closePath(); }
+    // el pigmento se carga junto a la línea y se corre, aclarándose, hacia el borde
+    const gr = ctx.createLinearGradient(0, s.fijo ? h : 0, 0, s.fijo ? 0 : h);
+    gr.addColorStop(0, pig(s.c, .13)); gr.addColorStop(.55, pig(s.c, .06)); gr.addColorStop(1, pig(s.c, .0));
+    ctx.fillStyle = gr; ctx.fill();
+  }
+  // margen de cambio a lápiz, muy suave (dentro de él la señal no suena)
+  const r0 = s.id === 'radar' ? ref.radar : ref[s.id];
+  if (r0 != null && (s.id !== 'radar' || (tel && tel.r && tel.r.pres))) {
+    ctx.setLineDash([1.5, 4]); ctx.strokeStyle = pig(s.c, .35); ctx.lineWidth = 1;
+    for (const sg of [1, -1]) { const y = Y(r0 + sg * s.u); if (y > 0 && y < h) { ctx.beginPath(); ctx.moveTo(w * .72, y); ctx.lineTo(w, y); ctx.stroke(); } }
+    ctx.setLineDash([]);
+  }
+  // la onda: trazo de tinta con un leve temblor de pincel
+  ctx.beginPath(); let pl = false;
+  for (const p of datos) { if (p[0] < t0 - 1) continue; if (p[1] == null) { pl = false; continue; } const x = X(p[0]), y = Y(p[1]); pl ? ctx.lineTo(x, y) : ctx.moveTo(x, y); pl = true; }
+  ctx.strokeStyle = pig(s.c, .9); ctx.lineWidth = 1.7; ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.stroke();
+  // cada vez que la señal tocó notas: una mancha que se abre fresca y se va secando
+  for (const ev of eventos) {
+    if (ev.t < t0 || !s.f.includes(ev.f)) continue;
+    let p = null; for (let j = datos.length - 1; j >= 0; j--) if (datos[j][0] <= ev.t) { p = datos[j]; break; }
+    const x = X(ev.t), y = p && p[1] != null ? Y(p[1]) : s.id === 'radar' && ev.x ? Y(ev.x) : h / 2;
+    const edad = t1 - ev.t, fresca = Math.max(0, 1 - edad / 3.5), abre = Math.min(1, edad / .5);
+    const r = Math.min(h * .22, 13) * (.6 + .4 * abre) * (1 + fresca * .5) * (1 + Math.min(ev.notas.length, 4) * .08);
+    mancha(ctx, x, y, r, FUENTES[ev.f].c, .2 + .35 * fresca, ev.sem);
+  }
+}
+function pintarValores() {
+  for (const C of celdas) {
+    C.v.textContent = tel ? C.s.texto(tel) : '—';
+    C.v.classList.toggle('mal', !!(tel && C.s.mal && C.s.mal(tel)));
+    if (C.s.id === 'radar') C.n.textContent = tel && tel.r && tel.r.pres ? (tel.r.mv ? 'persona · se mueve' : 'persona · quieta') : 'radar';
+  }
+}
+
+// =====================================================================
+//  PIE: último cambio + diagnóstico corto
+// =====================================================================
+function textoEvento(ev) {
+  const f = FUENTES[ev.f];
+  if (ev.f === 0) return 'persona ' + ev.txt;
+  if (ev.f === 1) return 'llega alguien ' + ev.txt;
+  if (ev.f === 2) return 'se fue la persona';
+  if (ev.f === 12) return 'un respiro: nada cambió en un rato';
+  return `${f.n} ${ev.d > 0 ? 'sube' : ev.d < 0 ? 'baja' : ''} a ${ev.txt}`.replace(/\s+/g, ' ');
+}
+function pintarPie(ev) { if (ev) document.getElementById('pieQue').textContent = textoEvento(ev); }
+function pintarDiag() {
+  const vivo = ahora() - tVivo < 2.5;
+  document.getElementById('punto').classList.toggle('vivo', vivo);
+  const d = document.getElementById('diag'); let txt = '', mal = false;
+  if (modo === 'prueba') txt = 'modo prueba · toca una onda para moverla';
+  else if (!vivo) txt = modo === 'nada' ? 'conéctate a la red «Experimental Synth»' : 'sin datos de la placa';
+  else if (tel) {
+    const p = [];
+    if (tel.r && !tel.r.uart) { p.push('radar mudo: revisa los cables'); mal = true; }
+    txt = p.join(' · ');
+  }
+  d.textContent = txt; d.classList.toggle('mal', mal);
+  if (!eventos.length) document.getElementById('pieQue').textContent = vivo ? 'escuchando el entorno…' : '';
+}
+
+// =====================================================================
+//  MODO PRUEBA (las mismas reglas que el firmware): tocar una onda mueve ese sensor
+// =====================================================================
+const sim = { lux: 450, h1: 46, h2: 58, temp: 22, co2: 430, ha: 52, uv: .2, hpa: 1009, dist: 400, persona: false };
+const animar = (k, obj, seg) => { const a = sim[k], t0 = performance.now(); const f = () => { const q = Math.min(1, (performance.now() - t0) / seg / 1000); sim[k] = a + (obj - a) * q; if (q < 1) requestAnimationFrame(f); }; f(); };
+function provocar(id) {
+  if (id === 'radar') {
+    if (!sim.persona) { sim.persona = true; sim.dist = 450; animar('dist', 60, 5); }
+    else if (sim.dist < 200) { animar('dist', 560, 4); setTimeout(() => sim.persona = false, 4300); }
+    else animar('dist', 60, 4);
+  }
+  if (id === 'luz') animar('lux', sim.lux > 100 ? 12 : 500, 1.5);
+  if (id === 'h1') animar('h1', sim.h1 > 80 ? 45 : sim.h1 + 9, 5);
+  if (id === 'h2') animar('h2', sim.h2 > 80 ? 55 : sim.h2 + 9, 5);
+  if (id === 'temp') animar('temp', sim.temp > 26 ? 21 : sim.temp + 2, 6);
+  if (id === 'co2') animar('co2', sim.co2 > 800 ? 430 : sim.co2 + 180, 6);
+  if (id === 'hum') animar('ha', sim.ha > 75 ? 50 : sim.ha + 8, 5);
+  if (id === 'uv') animar('uv', sim.uv > 2 ? .2 : 3, 2);
+  if (id === 'hpa') animar('hpa', sim.hpa + (Math.random() < .5 ? 1 : -1), 4);
+}
+const FIG = [[[0], [0]], [[0, 1], [0, 2]], [[0, 2], [0, 1]], [[-1, 0], [0, 1]], [[1, 0], [0, 2]], [[0, 0], [0, 3]], [[0, 2], [0, 3]], [[0, 6], [0, 4]],
+  [[0, 1, 2], [0, 2, 4]], [[0, 2, 4], [0, 1, 2]], [[0, 3, 2], [0, 2, 3]], [[2, 1, 0], [0, 2, 4]], [[0, -1, 1], [0, 2, 3]],
+  [[0, 1, 0, -1], [0, 1, 2, 3]], [[0, 2, 1, 3], [0, 2, 3, 5]], [[0, 1, 2, 4], [0, 1, 2, 4]]];
+const mt = { timer: null, tick: 0, uf: {}, ug: {}, der: 0, proxDer: 0, upf: {}, det: {}, pres: false, dref: 0, ultNota: 0, bpm: 72, dprev: 400 };
+const az = Math.random;
+const agendar = (off, g, p, f, v) => setTimeout(() => { if (modo !== 'prueba') return; g = Math.max(0, Math.min(26, g)); recibir({ k: 'n', f, g, m: gradoAMidi(g), v: lim01(v), p }); mt.ultNota = performance.now(); }, off * 60000 / (mt.bpm * 4));
+function figura(gb, dir, p, f, vel, nMin, nMax) {
+  const c = FIG.map((_, i) => i).filter(i => FIG[i][0].length >= nMin && FIG[i][0].length <= nMax && i !== mt.uf[f]);
+  const fi = c.length ? c[Math.floor(az() * c.length)] : 0; mt.uf[f] = fi;
+  const [ps, ts] = FIG[fi], rev = ps.length > 2 && az() < .25, est = az() < .3 ? 2 : 1;
+  let s = dir < 0 ? -1 : 1; if (dir === 0 && az() < .5) s = -1;
+  ps.forEach((_, k) => agendar(ts[k] * est, gb + s * ps[rev ? ps.length - 1 - k : k], p, f, vel * (k ? .75 + .25 * az() : 1)));
+  mt.ug[f] = gb;
+}
+const timbre = p => az() < .75 ? p : [2, 3, 4][Math.floor(az() * 3)];
+const seguir = (f, o) => { const pv = mt.ug[f]; if (!pv) return o; let d = o - pv; if (d > 3) d = 3 + Math.floor(az() * 2); else if (d < -3) d = -3 - Math.floor(az() * 2); else d += Math.floor(az() * 3) - 1; return pv + d; };
+const gDist = cm => 6 + Math.round(lim01(1 - cm / 600) * 14);
+function estimular(f, dir, x, z, minMs, txt) {
+  const t = performance.now();
+  if (mt.upf[f] && t - mt.upf[f] < minMs) return false;
+  mt.upf[f] = t;
+  recibir({ k: 'e', f, d: dir, x, z, txt });
+  if (t > mt.proxDer) { mt.der = [0, 3, 5, 1, 4][Math.floor(az() * 5)]; mt.proxDer = t + 60000 + az() * 60000; }
+  const D = mt.der;
+  if (f === 0) figura(seguir(0, gDist(x) + (D >> 1)), dir, timbre(3), 0, .45 + .4 * z, 1, z > .6 ? 4 : z > .25 ? 3 : 2);
+  else if (f === 1) figura(gDist(x) - 2 + D, 1, timbre(2), 1, .55, 3, 4);
+  else if (f === 2) figura(mt.ug[0] || 12, -1, timbre(3), 2, .42, 2, 3);
+  else if (f === 3 || f === 4) figura(seguir(f, 8 + Math.round(x * 12) + D), f === 3 ? 1 : -1, timbre(2), f, .4 + .3 * z, z > .5 ? 3 : 1, z > .5 ? 4 : 2);
+  else if (f === 5 || f === 6) { const n = dir > 0 ? 2 + Math.floor(z * 3) : 1; let g = 18 + Math.floor(az() * 5); for (let k = 0; k < n; k++) { agendar(k ? k + Math.floor(az() * 3) : 0, g, 2, f, .3 + .25 * z * az() + .1); g -= 1 + Math.floor(az() * 3); } }
+  else if (f === 7) figura(3 + Math.round(x * 9) + (D >> 1), dir, 4, 7, .5, 1, 2);
+  else if (f === 8) figura(seguir(8, 9 + Math.round(x * 8) + D), dir, timbre(4), 8, .45, 1, 3);
+  else if (f === 9) figura(17 + Math.round(x * 6), 1, 2, 9, .33, 2, 3);
+  else if (f === 10) agendar(0, (dir > 0 ? 4 : 0) + D % 3, 4, 10, .55);
+  else if (f === 11) figura(7 + Math.round(x * 8) + D, dir, timbre(3), 11, .4, 1, 2);
+  else if (f === 12) figura(6 + Math.floor(az() * 6) + D, 0, 4, 12, .3, 1, 2);
+  return true;
+}
+function detectar(id, v, u) {
+  if (v == null || isNaN(v)) return [0, 0];
+  if (mt.det[id] == null) { mt.det[id] = v; return [0, 0]; }
+  const c = v - mt.det[id]; if (Math.abs(c) < u) return [0, c];
+  mt.det[id] = v; return [c > 0 ? 1 : -1, c];
+}
+function pasoPrueba() {
+  mt.tick++;
+  const r = a => (az() - .5) * a, lux = sim.lux * (1 + r(.02)), T = sim.temp;
+  const t1 = T + .3 + r(.04), t2 = T - .2 + r(.04), ta = T + .6 + r(.04), tb = T - .4 + r(.04);
+  const P = sim.persona, dd = Math.round(sim.dist + r(6));
+  const mov = Math.abs(sim.dist - mt.dprev) > 2 ? Math.min(100, 40 + Math.abs(sim.dist - mt.dprev) * 4) : 15 + az() * 10; mt.dprev = sim.dist;
+  const o = { k: 't', lux, uv: sim.uv + r(.02), t1, h1: sim.h1 + r(.08), t2, h2: sim.h2 + r(.08), ta, ha: sim.ha + r(.1), tb, hpa: sim.hpa + r(.04), e1: 0, e2: 0,
+    co2: Math.round(sim.co2 + r(4)), tvoc: 40, r: { uart: 1, by: 0, fr: mt.tick * 2.5, st: P ? (mov > 30 ? 3 : 2) : 0, dd: P ? dd : 0, em: P ? Math.round(mov) : 0, mv: P && mov > 30 ? 1 : 0, out: +P, pres: +P },
+    bpm: mt.bpm, der: mt.der, vo: 0, cpu: 0 };
+  recibir(o);
+  if (mt.tick % 3 === 0) {
+    const ll = Math.log10(lux + 1); let d, c;
+    [d, c] = detectar('luz', ll, .05); if (d) estimular(d > 0 ? 3 : 4, d, lim01(ll / 3.5), lim01(Math.abs(c) / .5), 1200, fmt(lux, 0) + ' lx');
+    [d, c] = detectar('h1', Math.min(o.h1, 100), 1); if (d) estimular(5, d, lim01((o.h1 - 30) / 60), lim01(Math.abs(c) / 5), 1500, fmt(o.h1, 1) + ' %');
+    [d, c] = detectar('h2', Math.min(o.h2, 100), 1); if (d) estimular(6, d, lim01((o.h2 - 30) / 60), lim01(Math.abs(c) / 5), 1500, fmt(o.h2, 1) + ' %');
+    const tp = (t1 + t2 + ta + tb) / 4;
+    [d] = detectar('temp', tp, .3); if (d) estimular(7, d, lim01((tp - 5) / 30), .5, 3000, fmt(tp, 1) + ' °C');
+    [d, c] = detectar('co2', o.co2, 30); if (d) estimular(8, d, lim01((o.co2 - 400) / 1000), lim01(Math.abs(c) / 200), 3000, o.co2 + ' ppm');
+    [d] = detectar('uv', o.uv, .3); if (d) estimular(9, d, lim01(o.uv / 6), .5, 2000, fmt(o.uv, 1));
+    [d] = detectar('hpa', o.hpa, .3); if (d) estimular(10, d, 0, .5, 5000, fmt(o.hpa, 1) + ' hPa');
+    [d] = detectar('hum', o.ha, 1.5); if (d) estimular(11, d, o.ha / 100, .5, 3000, fmt(o.ha, 0) + ' %');
+  }
+  if (P !== mt.pres) { mt.pres = P; if (P) { estimular(1, 1, dd, 1, 1500, `a ${dd} cm`); mt.dref = dd; } else estimular(2, -1, mt.dref, .5, 1500, ''); }
+  else if (P && Math.abs(dd - mt.dref) >= 30) { const dir = dd < mt.dref ? 1 : -1; if (estimular(0, dir, dd, lim01(mov / 100), 450, `${dir > 0 ? 'se acerca' : 'se aleja'} ${dd} cm`)) mt.dref = dd; }
+  mt.bpm = Math.min(84, Math.max(56, 66 + (sim.temp - 18) * .5 + (P ? 8 : 0)));
+  if (performance.now() - mt.ultNota > 20000) estimular(12, 0, 0, 0, 0, '');
+}
+function iniciarPrueba() {
+  modo = 'prueba'; Object.assign(mt, { tick: 0, det: {}, pres: false, ultNota: performance.now(), upf: {} });
+  mt.timer = setInterval(pasoPrueba, 250);
+  document.getElementById('btnPrueba').setAttribute('aria-pressed', 'true');
+  document.getElementById('pieQue').textContent = 'toca una onda para mover ese sensor';
+  if (!sonido.activo) alternarSonido();
+}
+function detenerPrueba() {
+  clearInterval(mt.timer); mt.timer = null;
+  document.getElementById('btnPrueba').setAttribute('aria-pressed', 'false');
+  if (modo === 'prueba') modo = wifiActivo ? 'wifi' : 'nada';
+}
+
+// =====================================================================
+//  SONIDO EN EL TELÉFONO: gotas, piano eléctrico y flauta, cálidos
+// =====================================================================
+const sonido = {
+  activo: false, ctx: null,
+  iniciar() {
+    const c = this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const comp = c.createDynamicsCompressor(); comp.threshold.value = -16; comp.ratio.value = 4;
+    const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 5000;
+    const m = this.m = c.createGain(); m.gain.value = .55; m.connect(lp); lp.connect(comp); comp.connect(c.destination);
+    const n = c.sampleRate * 2.6, ir = c.createBuffer(2, n, c.sampleRate);
+    for (let ch = 0; ch < 2; ch++) { const d = ir.getChannelData(ch); let q = 0; for (let i = 0; i < n; i++) { q += ((az() * 2 - 1) - q) * .25; d[i] = q * (1 - i / n) ** 2.6; } }
+    const cv = c.createConvolver(); cv.buffer = ir; const e = this.e = c.createGain(); e.gain.value = .45; e.connect(cv); cv.connect(m);
+  },
+  nota(midi, p, vel, f) {
+    const c = this.ctx; if (!c) return;
+    const t = c.currentTime + .01, fr = 440 * 2 ** ((midi - 69) / 12), niv = (fr > 262 ? (262 / fr) ** .55 : 1) * vel * .5;
+    const a = c.createGain(); a.gain.value = 0;
+    const car = c.createOscillator(), mod = c.createOscillator(), ind = c.createGain(); car.frequency.value = fr; mod.connect(ind); ind.connect(car.frequency);
+    let dur = 3;
+    if (p === 4) { mod.frequency.value = fr * .5; ind.gain.value = fr * .25; a.gain.setValueAtTime(0, t); a.gain.linearRampToValueAtTime(niv * .8, t + .2); a.gain.setTargetAtTime(0, t + 1.2, .35); }
+    else if (p === 3) { mod.frequency.value = fr * 1.4; ind.gain.setValueAtTime(fr * .9, t); ind.gain.setTargetAtTime(fr * .15, t, .12); a.gain.setValueAtTime(0, t); a.gain.linearRampToValueAtTime(niv, t + .004); a.gain.setTargetAtTime(0, t + .01, .9); dur = 4; }
+    else { mod.frequency.value = fr; ind.gain.setValueAtTime(fr * 1.2, t); ind.gain.setTargetAtTime(0, t, .05); a.gain.setValueAtTime(0, t); a.gain.linearRampToValueAtTime(niv, t + .003); a.gain.setTargetAtTime(0, t + .005, .55); }
+    car.connect(a);
+    let out = a; if (c.createStereoPanner) { const pn = c.createStereoPanner(); pn.pan.value = f === 5 ? -.6 : f === 6 ? .6 : (az() - .5) * .4; a.connect(pn); out = pn; }
+    out.connect(this.m); out.connect(this.e);
+    car.start(t); mod.start(t); car.stop(t + dur); mod.stop(t + dur);
+  },
+};
+function alternarSonido() {
+  if (!sonido.ctx) sonido.iniciar();
+  sonido.ctx.resume(); sonido.activo = !sonido.activo;
+  document.getElementById('btnSonido').setAttribute('aria-pressed', String(sonido.activo));
+}
+
+// =====================================================================
+//  PANTALLA COMPLETA
+// =====================================================================
+function avisar(html, seg = 6) { const a = document.getElementById('aviso'); a.innerHTML = html; a.style.display = 'block'; clearTimeout(avisar.t); if (seg) avisar.t = setTimeout(() => a.style.display = 'none', seg * 1000); }
+const esAndroid = /Android/i.test(navigator.userAgent), esIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+// La ventanita que el teléfono abre solo al conectarse (el «portal») no permite pantalla completa.
+// Salida: avisarle a la placa que esta red ya está lista (así el teléfono cierra el portal y la usa normal)
+// y abrir la app en el navegador de verdad.
+async function abrirEnNavegador() {
+  try { await fetch('/listo', { cache: 'no-store' }); } catch (e) {}
+  if (esAndroid) location.href = 'intent://192.168.4.1/#Intent;scheme=http;package=com.android.chrome;S.browser_fallback_url=http%3A%2F%2F192.168.4.1%2F;end';
+  else avisar('Toca «Listo» arriba para cerrar esta ventana y abre <b>Safari</b> en <b>192.168.4.1</b>. Para verla a pantalla completa en iPhone: Compartir → «Agregar a pantalla de inicio», y ábrela desde ese ícono.', 0);
+}
+function ofrecerNavegador() {
+  avisar('Esta ventana no permite pantalla completa. <button id="btnAbrir" style="color:inherit;text-decoration:underline;font-size:13px">Abrir en ' + (esIOS ? 'Safari' : 'Chrome') + '</button>', 12);
+  document.getElementById('btnAbrir').onclick = abrirEnNavegador;
+}
+document.getElementById('btnPantalla').onclick = () => {
+  const d = document.documentElement;
+  if (document.fullscreenElement || document.webkitFullscreenElement) { (document.exitFullscreen || document.webkitExitFullscreen).call(document); return; }
+  const pedir = d.requestFullscreen || d.webkitRequestFullscreen;
+  if (!pedir || !(document.fullscreenEnabled || document.webkitFullscreenEnabled)) { ofrecerNavegador(); return; }
+  try { const p = pedir.call(d, { navigationUI: 'hide' }); if (p && p.catch) p.catch(ofrecerNavegador); } catch (e) { ofrecerNavegador(); }
+};
+
+// =====================================================================
+//  BOTONES Y CICLO
+// =====================================================================
+document.getElementById('btnSonido').onclick = alternarSonido;
+document.getElementById('btnPrueba').onclick = () => modo === 'prueba' ? detenerPrueba() : iniciarPrueba();
+if ('serial' in navigator) { const b = document.getElementById('btnUsb'); b.style.display = 'inline-block'; b.onclick = conectarUsb; }
+addEventListener('resize', () => { clearTimeout(pintarPapel.t); pintarPapel.t = setTimeout(pintarPapel, 200); });
+pintarPapel();
+sondearWifi();
+let tD = 0;
+function cuadro() {
+  celdas.forEach(pintarOnda);
+  if (ahora() - tD > .4) { tD = ahora(); pintarValores(); pintarDiag(); }
+  requestAnimationFrame(cuadro);
+}
+requestAnimationFrame(cuadro);
+window.__recibirLinea = recibirLinea;
+window.__cuadro = () => { celdas.forEach(pintarOnda); pintarValores(); pintarDiag(); };   // para probar con la pestaña oculta
+</script>
+</body>
+</html>
